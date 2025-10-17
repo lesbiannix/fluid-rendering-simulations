@@ -3,45 +3,46 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use glam::{Mat4, Vec2, Vec3};
 use instant::Instant;
-use vulkano::buffer::{
-    allocator::{AllocationCreateInfo, MemoryUsage, StandardMemoryAllocator},
-    Buffer, BufferContents, BufferCreateInfo, BufferUsage,
-};
-use vulkano::command_buffer::{
-    allocator::StandardCommandBufferAllocator,
-    AutoCommandBufferBuilder, CommandBufferUsage,
-};
-use vulkano::descriptor_set::{
-    allocator::StandardDescriptorSetAllocator,
-    PersistentDescriptorSet, WriteDescriptorSet,
-};
-use vulkano::device::{
-    physical::PhysicalDevice,
-    Device, DeviceCreateInfo, DeviceExtensions, Queue, QueueCreateInfo,
-};
-use vulkano::format::Format;
-use vulkano::image::{
-    view::ImageView,
-    AttachmentImage, ImageDimensions, ImageUsage, SwapchainImage,
-};
-use vulkano::instance::{Instance, InstanceCreateInfo};
-use vulkano::pipeline::{
-    graphics::{
-        depth_stencil::DepthStencilState,
-        input_assembly::InputAssemblyState,
-        vertex_input::Vertex,
-        viewport::{Viewport, ViewportState},
+use vulkano::{
+    buffer::{Buffer, BufferContents, BufferCreateInfo, BufferUsage},
+    command_buffer::{
+        allocator::StandardCommandBufferAllocator, AutoCommandBufferBuilder, CommandBufferUsage,
+        RenderPassBeginInfo, SubpassBeginInfo, SubpassContents,
     },
-    GraphicsPipeline, Pipeline, PipelineBindPoint,
+    descriptor_set::{
+        allocator::{StandardDescriptorSetAllocator, StandardDescriptorSetAllocatorCreateInfo},
+        PersistentDescriptorSet, WriteDescriptorSet,
+    },
+    device::{
+        physical::PhysicalDevice, Device, DeviceCreateInfo, DeviceExtensions, Queue,
+        QueueCreateInfo, QueueFlags,
+    },
+    format::Format,
+    image::{view::ImageView, Image, ImageCreateInfo, ImageType, ImageUsage},
+    instance::{Instance, InstanceCreateInfo},
+    memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator},
+    pipeline::{
+        graphics::{
+            color_blend::{ColorBlendAttachmentState, ColorBlendState},
+            input_assembly::InputAssemblyState,
+            multisample::MultisampleState,
+            rasterization::RasterizationState,
+            vertex_input::{Vertex, VertexDefinition},
+            viewport::{Viewport, ViewportState},
+            GraphicsPipelineCreateInfo,
+        },
+        layout::PipelineDescriptorSetLayoutCreateInfo,
+        DynamicState, GraphicsPipeline, Pipeline, PipelineBindPoint, PipelineLayout,
+        PipelineShaderStageCreateInfo,
+    },
+    render_pass::{Framebuffer, FramebufferCreateInfo, RenderPass, Subpass},
+    swapchain::{
+        acquire_next_image, PresentMode, Surface, Swapchain, SwapchainCreateInfo,
+        SwapchainPresentInfo,
+    },
+    sync::{self, GpuFuture},
+    Validated, VulkanError, VulkanLibrary,
 };
-use vulkano::render_pass::{Framebuffer, FramebufferCreateInfo, RenderPass, Subpass};
-use vulkano::swapchain::{
-    acquire_next_image, AcquireError, PresentMode, Surface, Swapchain, SwapchainCreateInfo,
-    SwapchainPresentInfo,
-};
-use vulkano::sync::{self, FlushError, GpuFuture};
-use vulkano::VulkanLibrary;
-use vulkano_win::{create_surface_from_winit, required_extensions};
 use winit::event::{ElementState, Event, MouseButton, VirtualKeyCode, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoop};
 use winit::window::{Window, WindowBuilder};
@@ -202,7 +203,7 @@ fn main() -> Result<()> {
     let window = Arc::new(WindowBuilder::new().with_title("Vulkan Water Simulation").build(&event_loop)?);
 
     let library = VulkanLibrary::new()?;
-    let required_extensions = required_extensions(window.as_ref());
+    let required_extensions = Surface::required_extensions(&event_loop);
     let instance = Instance::new(
         library,
         InstanceCreateInfo {
@@ -210,28 +211,39 @@ fn main() -> Result<()> {
             ..Default::default()
         },
     )?;
-    let surface = create_surface_from_winit(window.clone(), instance.clone())?;
+    let surface = Surface::from_window(instance.clone(), window.clone())?;
 
     let (physical_device, queue_family_index) = select_device(&instance, &surface)?;
-    let (device, queue) = create_device(&physical_device, queue_family_index)?;
+    let (device, mut queues) = create_device(&physical_device, queue_family_index)?;
+    let queue = queues.next().unwrap();
 
     let memory_allocator = Arc::new(StandardMemoryAllocator::new_default(device.clone()));
-    let command_buffer_allocator = StandardCommandBufferAllocator::new(device.clone(), Default::default());
-    let descriptor_set_allocator = StandardDescriptorSetAllocator::new(device.clone());
+    let command_buffer_allocator =
+        StandardCommandBufferAllocator::new(device.clone(), Default::default());
+    let descriptor_set_allocator = StandardDescriptorSetAllocator::new(
+        device.clone(),
+        StandardDescriptorSetAllocatorCreateInfo::default(),
+    );
 
-    let mut swapchain_state = create_swapchain(device.clone(), surface.clone(), window.clone())?;
+    let mut swapchain_state = create_swapchain(
+        device.clone(),
+        surface.clone(),
+        window.clone(),
+        memory_allocator.clone(),
+    )?;
 
     let mut simulation = WaterSimulation::new(64, 64);
     simulation.disturb(32, 32, 0.2);
     let indices = simulation.indices();
     let index_buffer = Buffer::from_iter(
-        memory_allocator.as_ref(),
+        memory_allocator.clone(),
         BufferCreateInfo {
             usage: BufferUsage::INDEX_BUFFER,
             ..Default::default()
         },
         AllocationCreateInfo {
-            usage: MemoryUsage::Upload,
+            memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
             ..Default::default()
         },
         indices.clone().into_iter(),
@@ -329,13 +341,14 @@ fn main() -> Result<()> {
 
                 let vertices = simulation.vertices();
                 let vertex_buffer = match Buffer::from_iter(
-                    memory_allocator.as_ref(),
+                    memory_allocator.clone(),
                     BufferCreateInfo {
                         usage: BufferUsage::VERTEX_BUFFER,
                         ..Default::default()
                     },
                     AllocationCreateInfo {
-                        usage: MemoryUsage::Upload,
+                        memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                            | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
                         ..Default::default()
                     },
                     vertices.into_iter(),
@@ -347,14 +360,17 @@ fn main() -> Result<()> {
                     }
                 };
 
-                let (image_index, suboptimal, acquire_future) = match acquire_next_image(swapchain_state.swapchain.clone(), None) {
-                    Ok(r) => r,
-                    Err(AcquireError::OutOfDate) => {
-                        recreate_swapchain = true;
-                        return;
-                    }
-                    Err(err) => panic!("failed to acquire image: {err}"),
-                };
+                let (image_index, suboptimal, acquire_future) =
+                    match acquire_next_image(swapchain_state.swapchain.clone(), None)
+                        .map_err(Validated::unwrap)
+                    {
+                        Ok(r) => r,
+                        Err(VulkanError::OutOfDate) => {
+                            recreate_swapchain = true;
+                            return;
+                        }
+                        Err(e) => panic!("failed to acquire image: {e}"),
+                    };
 
                 if suboptimal {
                     recreate_swapchain = true;
@@ -366,13 +382,14 @@ fn main() -> Result<()> {
                 };
                 let view_proj = camera.view_projection(aspect);
                 let uniform_buffer = match Buffer::from_data(
-                    memory_allocator.as_ref(),
+                    memory_allocator.clone(),
                     BufferCreateInfo {
                         usage: BufferUsage::UNIFORM_BUFFER,
                         ..Default::default()
                     },
                     AllocationCreateInfo {
-                        usage: MemoryUsage::Upload,
+                        memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                            | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
                         ..Default::default()
                     },
                     UniformBufferObject {
@@ -386,11 +403,12 @@ fn main() -> Result<()> {
                     }
                 };
 
-                let layout = pipeline.layout().set_layouts().get(0).unwrap().clone();
+                let layout = pipeline.layout().set_layouts().get(0).unwrap();
                 let set = PersistentDescriptorSet::new(
                     &descriptor_set_allocator,
-                    layout,
+                    layout.clone(),
                     [WriteDescriptorSet::buffer(0, uniform_buffer.clone())],
+                    [],
                 )
                 .unwrap();
 
@@ -407,34 +425,49 @@ fn main() -> Result<()> {
                 };
 
                 let viewport = Viewport {
-                    origin: [0.0, 0.0],
-                    dimensions: [
+                    offset: [0.0, 0.0],
+                    extent: [
                         swapchain_state.image_extent[0] as f32,
                         swapchain_state.image_extent[1] as f32,
                     ],
-                    depth_range: 0.0..1.0,
+                    depth_range: 0.0..=1.0,
                 };
 
                 builder
                     .begin_render_pass(
-                        swapchain_state.framebuffers[image_index as usize].clone(),
-                        vulkano::command_buffer::SubpassContents::Inline,
-                        vec![[0.0, 0.0, 0.0, 1.0].into(), 1f32.into()],
+                        RenderPassBeginInfo {
+                            clear_values: vec![
+                                Some([0.0, 0.0, 0.0, 1.0].into()),
+                                Some(1f32.into()),
+                            ],
+                            ..RenderPassBeginInfo::framebuffer(
+                                swapchain_state.framebuffers[image_index as usize].clone(),
+                            )
+                        },
+                        SubpassBeginInfo {
+                            contents: SubpassContents::Inline,
+                            ..Default::default()
+                        },
                     )
                     .unwrap()
-                    .set_viewport(0, [viewport.clone()])
+                    .set_viewport(0, [viewport.clone()].into_iter().collect())
+                    .unwrap()
                     .bind_pipeline_graphics(pipeline.clone())
+                    .unwrap()
                     .bind_descriptor_sets(
                         PipelineBindPoint::Graphics,
                         pipeline.layout().clone(),
                         0,
                         set,
                     )
+                    .unwrap()
                     .bind_vertex_buffers(0, vertex_buffer.clone())
+                    .unwrap()
                     .bind_index_buffer(index_buffer.clone())
+                    .unwrap()
                     .draw_indexed(index_buffer.len() as u32, 1, 0, 0, 0)
                     .unwrap()
-                    .end_render_pass()
+                    .end_render_pass(Default::default())
                     .unwrap();
 
                 let command_buffer = builder.build().unwrap();
@@ -454,11 +487,11 @@ fn main() -> Result<()> {
                     )
                     .then_signal_fence_and_flush();
 
-                match future {
+                match future.map_err(Validated::unwrap) {
                     Ok(future) => {
                         previous_frame_end = Some(future.boxed());
                     }
-                    Err(FlushError::OutOfDate) => {
+                    Err(VulkanError::OutOfDate) => {
                         recreate_swapchain = true;
                         previous_frame_end = Some(sync::now(device.clone()).boxed());
                     }
@@ -474,19 +507,20 @@ fn main() -> Result<()> {
 }
 
 struct SwapchainState {
-    swapchain: Arc<Swapchain<Window>>,
-    images: Vec<Arc<SwapchainImage<Window>>>,
+    swapchain: Arc<Swapchain>,
+    images: Vec<Arc<Image>>,
     image_format: Format,
     image_extent: [u32; 2],
     framebuffers: Vec<Arc<Framebuffer>>,
-    depth_image: Arc<AttachmentImage>,
+    depth_image: Arc<Image>,
     render_pass: Arc<RenderPass>,
 }
 
 fn create_swapchain(
     device: Arc<Device>,
-    surface: Arc<Surface<Window>>,
+    surface: Arc<Surface>,
     window: Arc<Window>,
+    memory_allocator: Arc<StandardMemoryAllocator>,
 ) -> Result<SwapchainState> {
     let physical_device = device.physical_device();
     let capabilities = physical_device
@@ -507,10 +541,14 @@ fn create_swapchain(
         surface.clone(),
         SwapchainCreateInfo {
             min_image_count: capabilities.min_image_count + 1,
-            image_format: Some(image_format),
+            image_format,
             image_extent,
             image_usage: ImageUsage::COLOR_ATTACHMENT,
-            composite_alpha: capabilities.supported_composite_alpha.iter().next().unwrap(),
+            composite_alpha: capabilities
+                .supported_composite_alpha
+                .into_iter()
+                .next()
+                .unwrap(),
             present_mode: PresentMode::Fifo,
             ..Default::default()
         },
@@ -520,15 +558,16 @@ fn create_swapchain(
 
     let render_pass = create_render_pass(device.clone(), image_format);
 
-    let depth_image = AttachmentImage::with_usage(
-        device.clone(),
-        ImageDimensions::Dim2d {
-            width: image_extent[0],
-            height: image_extent[1],
-            array_layers: 1,
+    let depth_image = Image::new(
+        memory_allocator.clone(),
+        ImageCreateInfo {
+            image_type: ImageType::Dim2d,
+            format: Format::D16_UNORM,
+            extent: [image_extent[0], image_extent[1], 1],
+            usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT,
+            ..Default::default()
         },
-        Format::D16_UNORM,
-        ImageUsage::DEPTH_STENCIL_ATTACHMENT,
+        AllocationCreateInfo::default(),
     )?;
 
     let framebuffers = create_framebuffers(&images, depth_image.clone(), render_pass.clone());
@@ -549,16 +588,16 @@ fn create_render_pass(device: Arc<Device>, color_format: Format) -> Arc<RenderPa
         device.clone(),
         attachments: {
             color: {
-                load: Clear,
-                store: Store,
                 format: color_format,
                 samples: 1,
+                load_op: Clear,
+                store_op: Store,
             },
             depth: {
-                load: Clear,
-                store: DontCare,
                 format: Format::D16_UNORM,
                 samples: 1,
+                load_op: Clear,
+                store_op: DontCare,
             }
         },
         pass: {
@@ -570,8 +609,8 @@ fn create_render_pass(device: Arc<Device>, color_format: Format) -> Arc<RenderPa
 }
 
 fn create_framebuffers(
-    images: &[Arc<SwapchainImage<Window>>],
-    depth_image: Arc<AttachmentImage>,
+    images: &[Arc<Image>],
+    depth_image: Arc<Image>,
     render_pass: Arc<RenderPass>,
 ) -> Vec<Arc<Framebuffer>> {
     images
@@ -593,27 +632,57 @@ fn create_framebuffers(
 
 fn create_pipeline(
     device: Arc<Device>,
-    vs: vs::Shader,
-    fs: fs::Shader,
+    vs: Arc<vulkano::shader::ShaderModule>,
+    fs: Arc<vulkano::shader::ShaderModule>,
     render_pass: Arc<RenderPass>,
     extent: [u32; 2],
 ) -> Arc<GraphicsPipeline> {
     let viewport = Viewport {
-        origin: [0.0, 0.0],
-        dimensions: [extent[0] as f32, extent[1] as f32],
-        depth_range: 0.0..1.0,
+        offset: [0.0, 0.0],
+        extent: [extent[0] as f32, extent[1] as f32],
+        depth_range: 0.0..=1.0,
     };
 
-    GraphicsPipeline::start()
-        .vertex_input_state(VertexData::per_vertex())
-        .vertex_shader(vs.entry_point("main").unwrap(), ())
-        .input_assembly_state(InputAssemblyState::new())
-        .viewport_state(ViewportState::viewport_fixed_scissor_irrelevant([viewport]))
-        .fragment_shader(fs.entry_point("main").unwrap(), ())
-        .depth_stencil_state(DepthStencilState::simple_depth_test())
-        .render_pass(Subpass::from(render_pass, 0).unwrap())
-        .build(device.clone())
-        .unwrap()
+    let vs = vs.entry_point("main").unwrap();
+    let fs = fs.entry_point("main").unwrap();
+    let vertex_input_state = VertexData::per_vertex()
+        .definition(&vs.info().input_interface)
+        .unwrap();
+    let stages = [
+        PipelineShaderStageCreateInfo::new(vs.clone()),
+        PipelineShaderStageCreateInfo::new(fs.clone()),
+    ];
+    let descriptor_set_info =
+        PipelineDescriptorSetLayoutCreateInfo::from_stages(&stages);
+    let pipeline_layout_info = descriptor_set_info
+        .into_pipeline_layout_create_info(device.clone())
+        .unwrap();
+    let layout = PipelineLayout::new(device.clone(), pipeline_layout_info).unwrap();
+    let subpass = Subpass::from(render_pass, 0).unwrap();
+
+    GraphicsPipeline::new(
+        device.clone(),
+        None,
+        GraphicsPipelineCreateInfo {
+            stages: stages.into_iter().collect(),
+            vertex_input_state: Some(vertex_input_state),
+            input_assembly_state: Some(InputAssemblyState::default()),
+            viewport_state: Some(ViewportState {
+                viewports: [viewport].into_iter().collect(),
+                ..Default::default()
+            }),
+            rasterization_state: Some(RasterizationState::default()),
+            multisample_state: Some(MultisampleState::default()),
+            color_blend_state: Some(ColorBlendState {
+                attachments: vec![ColorBlendAttachmentState::default()],
+                ..Default::default()
+            }),
+            dynamic_state: [DynamicState::Viewport].into_iter().collect(),
+            subpass: Some(subpass.into()),
+            ..GraphicsPipelineCreateInfo::layout(layout)
+        },
+    )
+    .unwrap()
 }
 
 fn recreate_swapchain_state(
@@ -626,38 +695,48 @@ fn recreate_swapchain_state(
     if new_size.width == 0 || new_size.height == 0 {
         return Ok(());
     }
-    let (new_swapchain, new_images) = match swapchain_state.swapchain.recreate(SwapchainCreateInfo {
-        image_extent: [new_size.width, new_size.height],
-        ..swapchain_state.swapchain.create_info()
-    }) {
-        Ok(r) => r,
-        Err(vulkano::swapchain::SwapchainCreationError::ImageExtentNotSupported { .. }) => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
+    let (new_swapchain, new_images) =
+        match swapchain_state.swapchain.recreate(SwapchainCreateInfo {
+            image_extent: [new_size.width, new_size.height],
+            ..swapchain_state.swapchain.create_info()
+        }) {
+            Ok(r) => r,
+            Err(e) => return Err(e.into()),
+        };
     swapchain_state.swapchain = new_swapchain;
     swapchain_state.images = new_images;
     swapchain_state.image_extent = [new_size.width, new_size.height];
     swapchain_state.image_format = swapchain_state.swapchain.image_format();
-    swapchain_state.depth_image = AttachmentImage::with_usage(
-        device.clone(),
-        ImageDimensions::Dim2d {
-            width: swapchain_state.image_extent[0],
-            height: swapchain_state.image_extent[1],
-            array_layers: 1,
+    let memory_allocator =
+        Arc::new(StandardMemoryAllocator::new_default(device.clone()));
+    swapchain_state.depth_image = Image::new(
+        memory_allocator.clone(),
+        ImageCreateInfo {
+            image_type: ImageType::Dim2d,
+            format: Format::D16_UNORM,
+            extent: [
+                swapchain_state.image_extent[0],
+                swapchain_state.image_extent[1],
+                1,
+            ],
+            usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT,
+            ..Default::default()
         },
-        Format::D16_UNORM,
-        ImageUsage::DEPTH_STENCIL_ATTACHMENT,
+        AllocationCreateInfo::default(),
     )?;
-    swapchain_state.render_pass = create_render_pass(device.clone(), swapchain_state.image_format);
+    swapchain_state.render_pass =
+        create_render_pass(device.clone(), swapchain_state.image_format);
     swapchain_state.framebuffers = create_framebuffers(
         &swapchain_state.images,
         swapchain_state.depth_image.clone(),
         swapchain_state.render_pass.clone(),
     );
+    let vs = vs::load(device.clone())?;
+    let fs = fs::load(device.clone())?;
     *pipeline = create_pipeline(
         device.clone(),
-        vs::load(device.clone())?,
-        fs::load(device.clone())?,
+        vs,
+        fs,
         swapchain_state.render_pass.clone(),
         swapchain_state.image_extent,
     );
@@ -666,23 +745,20 @@ fn recreate_swapchain_state(
 
 fn select_device(
     instance: &Arc<Instance>,
-    surface: &Arc<Surface<Window>>,
+    surface: &Arc<Surface>,
 ) -> Result<(Arc<PhysicalDevice>, u32)> {
     instance
         .enumerate_physical_devices()?
-        .filter_map(|device| {
-            let queue_family_index = device
-                .queue_family_properties()
+        .filter(|p| p.supported_extensions().khr_swapchain)
+        .filter_map(|p| {
+            p.queue_family_properties()
                 .iter()
                 .enumerate()
-                .find(|(index, info)| {
-                    info.queue_flags.graphics
-                        && device
-                            .surface_support(*index as u32, surface)
-                            .unwrap_or(false)
+                .position(|(i, q)| {
+                    q.queue_flags.contains(QueueFlags::GRAPHICS)
+                        && p.surface_support(i as u32, surface).unwrap_or(false)
                 })
-                .map(|(index, _)| index as u32)?;
-            Some((device, queue_family_index))
+                .map(|i| (p, i as u32))
         })
         .next()
         .ok_or_else(|| anyhow!("No suitable physical device found"))
@@ -691,8 +767,8 @@ fn select_device(
 fn create_device(
     physical_device: &Arc<PhysicalDevice>,
     queue_family_index: u32,
-) -> Result<(Arc<Device>, Arc<Queue>)> {
-    let (device, mut queues) = Device::new(
+) -> Result<(Arc<Device>, impl ExactSizeIterator<Item = Arc<Queue>>)> {
+    let (device, queues) = Device::new(
         physical_device.clone(),
         DeviceCreateInfo {
             queue_create_infos: vec![QueueCreateInfo {
@@ -706,6 +782,5 @@ fn create_device(
             ..Default::default()
         },
     )?;
-    let queue = queues.next().ok_or_else(|| anyhow!("Missing queue"))?;
-    Ok((device, queue))
+    Ok((device, queues))
 }
